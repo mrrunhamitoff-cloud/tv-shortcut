@@ -14,11 +14,17 @@ on:
         description: "Ссылка (необязательно, вместо пакета)"
         required: false
         default: ""
+      banner_file:
+        description: "Имя файла картинки из репозитория (например: youtube.png), пусто = авто"
+        required: false
+        default: ""
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -33,12 +39,13 @@ jobs:
           APP_NAME: ${{ inputs.app_name }}
           PKG: ${{ inputs.package_name }}
           URL: ${{ inputs.url }}
+          BANNER: ${{ inputs.banner_file }}
         run: |
           pip install pillow
           python3 - <<'PY'
           import os, re, json, hashlib, textwrap
           from xml.sax.saxutils import escape
-          from PIL import Image, ImageDraw, ImageFont
+          from PIL import Image, ImageDraw, ImageFont, ImageOps
 
           name = os.environ["APP_NAME"].strip() or "Shortcut"
           pkg = os.environ["PKG"].strip()
@@ -173,22 +180,31 @@ jobs:
           """.replace("__PKG__", json.dumps(pkg)).replace("__URL__", json.dumps(url))
           w("proj/app/src/main/java/tv/shortcut/app/MainActivity.java", java)
 
-          colors = [(33,150,243),(67,160,71),(229,57,53),(142,36,170),(245,124,0)]
-          color = colors[int(hashlib.md5(name.encode()).hexdigest(), 16) % len(colors)]
-          img = Image.new("RGB", (320, 180), color)
-          d = ImageDraw.Draw(img)
-          try:
-              font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 30)
-          except Exception:
-              font = ImageFont.load_default()
-          lines = (textwrap.wrap(name, 14) or [name])[:3]
-          y = (180 - len(lines) * 38) // 2
-          for line in lines:
-              b = d.textbbox((0, 0), line, font=font)
-              d.text(((320 - (b[2] - b[0])) // 2, y), line, font=font, fill="white")
-              y += 38
           os.makedirs("proj/app/src/main/res/drawable", exist_ok=True)
-          img.save("proj/app/src/main/res/drawable/tv_banner.png")
+          banner = os.environ.get("BANNER", "").strip()
+          if banner and os.path.isfile(banner):
+              src = ImageOps.contain(Image.open(banner).convert("RGB"), (320, 180))
+              canvas = Image.new("RGB", (320, 180), (0, 0, 0))
+              canvas.paste(src, ((320 - src.width) // 2, (180 - src.height) // 2))
+              canvas.save("proj/app/src/main/res/drawable/tv_banner.png")
+          else:
+              if banner:
+                  print("Файл картинки не найден: " + banner + ", делаю баннер автоматически")
+              colors = [(33,150,243),(67,160,71),(229,57,53),(142,36,170),(245,124,0)]
+              color = colors[int(hashlib.md5(name.encode()).hexdigest(), 16) % len(colors)]
+              img = Image.new("RGB", (320, 180), color)
+              d = ImageDraw.Draw(img)
+              try:
+                  font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 30)
+              except Exception:
+                  font = ImageFont.load_default()
+              lines = (textwrap.wrap(name, 14) or [name])[:3]
+              y = (180 - len(lines) * 38) // 2
+              for line in lines:
+                  b = d.textbbox((0, 0), line, font=font)
+                  d.text(((320 - (b[2] - b[0])) // 2, y), line, font=font, fill="white")
+                  y += 38
+              img.save("proj/app/src/main/res/drawable/tv_banner.png")
           PY
 
       - name: Build APK
