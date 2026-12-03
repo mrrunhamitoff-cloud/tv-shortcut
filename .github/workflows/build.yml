@@ -1,0 +1,200 @@
+name: Build TV shortcut
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_name:
+        description: "Название ярлыка (например: YouTube)"
+        required: true
+      package_name:
+        description: "Имя пакета приложения (например: com.google.android.youtube)"
+        required: false
+        default: ""
+      url:
+        description: "Ссылка (необязательно, вместо пакета)"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Generate project
+        env:
+          APP_NAME: ${{ inputs.app_name }}
+          PKG: ${{ inputs.package_name }}
+          URL: ${{ inputs.url }}
+        run: |
+          pip install pillow
+          python3 - <<'PY'
+          import os, re, json, hashlib, textwrap
+          from xml.sax.saxutils import escape
+          from PIL import Image, ImageDraw, ImageFont
+
+          name = os.environ["APP_NAME"].strip() or "Shortcut"
+          pkg = os.environ["PKG"].strip()
+          url = os.environ["URL"].strip()
+
+          if not pkg and not url:
+              raise SystemExit("Укажите имя пакета или ссылку")
+          if pkg and not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)*", pkg):
+              raise SystemExit("Некорректное имя пакета: " + pkg)
+
+          suffix = pkg if pkg else "web_" + hashlib.sha1(url.encode()).hexdigest()[:8]
+          app_id = "tvshortcut." + suffix
+
+          def w(path, text):
+              os.makedirs(os.path.dirname(path), exist_ok=True)
+              with open(path, "w", encoding="utf-8") as f:
+                  f.write(text)
+
+          w("proj/settings.gradle", """pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "shortcut"
+          include ':app'
+          """)
+
+          w("proj/build.gradle", """plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          """)
+
+          w("proj/gradle.properties", "org.gradle.jvmargs=-Xmx2g\n")
+
+          w("proj/app/build.gradle", """plugins {
+              id 'com.android.application'
+          }
+          android {
+              namespace 'tv.shortcut.app'
+              compileSdk 34
+              defaultConfig {
+                  applicationId "__APPID__"
+                  minSdk 21
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
+              }
+          }
+          tasks.withType(JavaCompile) { options.encoding = 'UTF-8' }
+          """.replace("__APPID__", app_id))
+
+          queries = '<queries><package android:name="%s" /></queries>' % pkg if pkg else ""
+          w("proj/app/src/main/AndroidManifest.xml", """<?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-feature android:name="android.software.leanback" android:required="false" />
+              <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+              __QUERIES__
+              <application
+                  android:label="@string/app_name"
+                  android:icon="@drawable/tv_banner"
+                  android:banner="@drawable/tv_banner">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:theme="@android:style/Theme.Translucent.NoTitleBar">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                          <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          """.replace("__QUERIES__", queries))
+
+          label = escape(name).replace("'", "\\'")
+          w("proj/app/src/main/res/values/strings.xml",
+            '<resources><string name="app_name">%s</string></resources>\n' % label)
+
+          java = """package tv.shortcut.app;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.widget.Toast;
+
+          public class MainActivity extends Activity {
+              private static final String TARGET_PACKAGE = __PKG__;
+              private static final String TARGET_URL = __URL__;
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  try {
+                      launch();
+                  } catch (Exception e) {
+                      Toast.makeText(this, "Не удалось открыть: " + e.getMessage(), Toast.LENGTH_LONG).show();
+                  }
+                  finish();
+              }
+
+              private void launch() {
+                  Intent intent;
+                  if (!TARGET_URL.isEmpty()) {
+                      intent = new Intent(Intent.ACTION_VIEW, Uri.parse(TARGET_URL));
+                      intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                      if (!TARGET_PACKAGE.isEmpty()) {
+                          intent.setPackage(TARGET_PACKAGE);
+                          try {
+                              startActivity(intent);
+                              return;
+                          } catch (Exception ignored) {
+                              intent.setPackage(null);
+                          }
+                      }
+                  } else {
+                      intent = getPackageManager().getLeanbackLaunchIntentForPackage(TARGET_PACKAGE);
+                      if (intent == null) {
+                          intent = getPackageManager().getLaunchIntentForPackage(TARGET_PACKAGE);
+                      }
+                      if (intent == null) {
+                          Toast.makeText(this, "Приложение не установлено: " + TARGET_PACKAGE, Toast.LENGTH_LONG).show();
+                          return;
+                      }
+                      intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                  }
+                  startActivity(intent);
+              }
+          }
+          """.replace("__PKG__", json.dumps(pkg)).replace("__URL__", json.dumps(url))
+          w("proj/app/src/main/java/tv/shortcut/app/MainActivity.java", java)
+
+          colors = [(33,150,243),(67,160,71),(229,57,53),(142,36,170),(245,124,0)]
+          color = colors[int(hashlib.md5(name.encode()).hexdigest(), 16) % len(colors)]
+          img = Image.new("RGB", (320, 180), color)
+          d = ImageDraw.Draw(img)
+          try:
+              font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 30)
+          except Exception:
+              font = ImageFont.load_default()
+          lines = (textwrap.wrap(name, 14) or [name])[:3]
+          y = (180 - len(lines) * 38) // 2
+          for line in lines:
+              b = d.textbbox((0, 0), line, font=font)
+              d.text(((320 - (b[2] - b[0])) // 2, y), line, font=font, fill="white")
+              y += 38
+          os.makedirs("proj/app/src/main/res/drawable", exist_ok=True)
+          img.save("proj/app/src/main/res/drawable/tv_banner.png")
+          PY
+
+      - name: Build APK
+        run: gradle --no-daemon -p proj assembleDebug
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tv-shortcut
+          path: proj/app/build/outputs/apk/debug/app-debug.apk
